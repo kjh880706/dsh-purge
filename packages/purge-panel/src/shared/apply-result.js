@@ -1,4 +1,5 @@
 import { runtimeRepairDetails } from "./runtime-error.js";
+import { diagnosticText } from "./locale.js";
 
 // Presentation of apply results only. Never converts unknown or failed work into success.
 export function incompleteApplyDetail(result, t) {
@@ -19,9 +20,16 @@ export function incompleteApplyDetail(result, t) {
   }
   const liangshen = result.cmd_flash?.liangshenDetails;
   if (liangshen?.ok === false && Array.isArray(liangshen.files)) {
+    const label = t("apply.liangshenFilter");
     for (const row of liangshen.files) {
       if (row.error)
-        parts.push(["梁神提示词过滤", row.file, row.error].join(" · "));
+        parts.push(
+          [
+            label !== "apply.liangshenFilter" ? label : "梁神提示词过滤",
+            row.file,
+            diagnosticText(row.error),
+          ].join(" · "),
+        );
     }
   } else if (result.cmd_flash?.ok === false)
     parts.push(
@@ -47,6 +55,11 @@ export function incompleteApplyDetail(result, t) {
 export function restoreFailure(result, t) {
   if (result?.error) return result.error;
   const failures = Array.isArray(result?.failed) ? [...result.failed] : [];
+  if (Array.isArray(result?.errors)) failures.push(...result.errors);
+  for (const error of Array.isArray(result?.patches?.errors)
+    ? result.patches.errors
+    : [])
+    failures.push(Array.isArray(error) ? error.join(" · ") : error);
   function inspect(value, path) {
     if (
       typeof value === "string" &&
@@ -62,10 +75,13 @@ export function restoreFailure(result, t) {
       inspect(item, path + "/" + key);
   }
   inspect(result?.shim, "shim");
+  inspect(result?.flash, "flash");
   if (
     result?.ok !== true ||
     result.complete === false ||
+    result.failed > 0 ||
     result.errors > 0 ||
+    result.patches?.errors > 0 ||
     failures.length
   )
     return t("revert.failed", {

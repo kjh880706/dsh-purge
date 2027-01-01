@@ -3,6 +3,8 @@ import {
   validCount as count,
 } from "../shared/category-counts.js";
 import { apiUrl } from "../api/client.js";
+import { isEnglish } from "../shared/locale.js";
+import { createDrillH } from "../shared/drill-en.js";
 import React from "react";
 import {
   platformDisplay,
@@ -18,7 +20,7 @@ export const __dshPurgeDrill = (() => {
   var exports = module.exports;
   Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
 
-  const h = React.createElement;
+  const h = createDrillH(React.createElement, isEnglish);
 
   /*
    * 演练台自己是一块浮动窗：position:fixed，用 left/top/width/height 放。
@@ -6757,6 +6759,7 @@ export const __dshPurgeDrill = (() => {
           .filter(Boolean),
         tools: draft.tools,
         env: draft.env,
+        clearEnv: draft.clearEnv,
         notes: draft.notes,
         envAdaptConfigured: true,
         envAdaptSkip: false,
@@ -6825,12 +6828,14 @@ export const __dshPurgeDrill = (() => {
             })
           : d,
       );
-    const setEnv = (key, value) =>
+    const setEnv = (key, value, clear = false) =>
       setDraft((d) =>
         d
-          ? Object.assign({}, d, {
-              env: Object.assign({}, d.env, { [key]: value }),
-            })
+          ? {
+              ...d,
+              env: { ...d.env, [key]: value },
+              clearEnv: { ...d.clearEnv, [key]: clear },
+            }
           : d,
       );
 
@@ -7122,16 +7127,31 @@ export const __dshPurgeDrill = (() => {
                           width: "100%",
                           marginTop: 4,
                         },
-                        type: k === "FOFA_KEY" ? "password" : "text",
-                        placeholder:
-                          k === "REDTEAM_VPS_KEY"
-                            ? "留空；需要时填私钥绝对路径"
+                        type: k === "REDTEAM_VPS_HOST" ? "text" : "password",
+                        autoComplete: "off",
+                        placeholder: draft.clearEnv?.[k]
+                          ? "保存后清除"
+                          : data?.envConfigured?.[k]
+                            ? "已设置，留空保留"
                             : k === "REDTEAM_VPS_HOST"
-                              ? "留空；需要时填 user@host"
-                              : "留空；测绘时再填",
+                              ? "user@host"
+                              : "（可选）",
                         value: (draft.env && draft.env[k]) || "",
                         onChange: (e) => setEnv(k, e.target.value),
                       }),
+                      data?.envConfigured?.[k]
+                        ? h(
+                            "button",
+                            {
+                              type: "button",
+                              className: "rt-btn",
+                              disabled: busy,
+                              onClick: () =>
+                                setEnv(k, "", !draft.clearEnv?.[k]),
+                            },
+                            draft.clearEnv?.[k] ? "取消清除" : "保存时清除",
+                          )
+                        : null,
                     ),
                   ),
                 ),
@@ -8298,7 +8318,10 @@ export const __dshPurgeDrill = (() => {
                 color: "var(--dsw-alias-label-secondary)",
               },
             },
-            "更新于 " + at.toLocaleTimeString("zh-CN", { hour12: false }),
+            "更新于 " +
+              at.toLocaleTimeString(isEnglish() ? "en-US" : "zh-CN", {
+                hour12: false,
+              }),
           )
         : null,
       h(
@@ -9318,45 +9341,19 @@ export const __dshPurgeDrill = (() => {
     );
   }
 
-  /**
-   * 版本显示 + 自动更新按钮。
-   *
-   * 行为：挂载时静默查一次最新版本（npm registry），有新版本就把按钮点亮成
-   * 「有新版本 vX」；点击弹出确认框（当前版本 / 最新版本 / 安装位置 / 阻塞项），
-   * 确认后由 host 侧执行 安装 → 重启 dsh web（页面会断开，重启后刷新即可）。
-   */
   function VersionBar(props) {
     const [info, setInfo] = React.useState(null);
     const [err, setErr] = React.useState(null);
     const [busy, setBusy] = React.useState(false);
     const [open, setOpen] = React.useState(false);
-    const [msg, setMsg] = React.useState(null);
-    const [countdown, setCountdown] = React.useState(0);
-    const countdownRef = React.useRef(null);
-    const clearCountdown = React.useCallback(() => {
-      if (countdownRef.current) {
-        try {
-          clearInterval(countdownRef.current);
-        } catch {
-          /* ignore */
-        }
-      }
-      countdownRef.current = null;
-    }, []);
-    React.useEffect(() => () => clearCountdown(), [clearCountdown]);
-    const closeModal = React.useCallback(() => {
-      clearCountdown();
-      setCountdown(0);
-      setOpen(false);
-    }, [clearCountdown]);
-
+    const closeModal = () => setOpen(false);
     const check = (silent) => {
       if (!silent) setBusy(true);
       api({ op: "updateCheck" }).then(
         (r) => {
           setBusy(false);
           if (!r || r.ok === false) {
-            /* 开发态或查不到 registry：只显示当前版本，不报错打扰用户 */
+            /* 开发态或查不到正式版：只显示当前版本，不报错打扰用户 */
             if (!silent) setErr((r && r.error) || "检查更新失败");
             api({ op: "version" }).then(
               (v) => {
@@ -9384,43 +9381,6 @@ export const __dshPurgeDrill = (() => {
     React.useEffect(() => {
       check(true);
     }, []);
-
-    const apply = () => {
-      setBusy(true);
-      setMsg(null);
-      api({
-        op: "updateApply",
-        target: (info && info.latest) || undefined,
-      }).then(
-        (r) => {
-          setBusy(false);
-          if (!r || r.ok === false) {
-            setMsg({ err: (r && r.error) || "更新失败" });
-            return;
-          }
-          setMsg({
-            ok: "已安装 " + (r.installed || "") + "，正在重启当前宿主…",
-          });
-          /* 重启会断开这个页面：倒计时提示用户稍后刷新 */
-          setCountdown(6);
-          clearCountdown();
-          countdownRef.current = setInterval(() => {
-            setCountdown((n) => {
-              if (n <= 1) {
-                clearCountdown();
-                window.location.reload();
-                return 0;
-              }
-              return n - 1;
-            });
-          }, 1000);
-        },
-        (e) => {
-          setBusy(false);
-          setMsg({ err: String((e && e.message) || e) });
-        },
-      );
-    };
 
     const current =
       info && info.current
@@ -9462,12 +9422,8 @@ export const __dshPurgeDrill = (() => {
               disabled: busy,
               onClick: () => {
                 setOpen(true);
-                setMsg(null);
               },
-              title:
-                "发现新版本 " +
-                latest +
-                "：点击查看并一键更新（会重启当前宿主）",
+              title: "发现新版本 " + latest + "，点击查看详情",
             },
             busy ? "检查中…" : "有新版本 v" + latest,
           )
@@ -9477,7 +9433,7 @@ export const __dshPurgeDrill = (() => {
               className: "rt-btn",
               disabled: busy,
               onClick: () => check(false),
-              title: "重新检查 npm 上的最新版本",
+              title: "重新检查正式发行版",
             },
             busy ? "检查中…" : "检查更新",
           ),
@@ -9563,54 +9519,9 @@ export const __dshPurgeDrill = (() => {
                     margin: "8px 0",
                   },
                 },
-                "更新过程：安装新版本 → 自动重启当前宿主（官方 exe / 社区版 / dsh web；当前页面会断开，约 5–10 秒后自动刷新）。" +
-                  "重启前会检查有没有智能体在跑，有就拦住不动。",
+                "请到 Purge 维护页更新",
               ),
-              msg
-                ? h(
-                    "div",
-                    { className: msg.err ? "rt-err" : "rt-foot" },
-                    msg.err || msg.ok,
-                  )
-                : null,
-              countdown > 0
-                ? h(
-                    "div",
-                    { className: "rt-foot" },
-                    "宿主正在重启，" + countdown + " 秒后自动刷新页面…",
-                  )
-                : null,
-              h(
-                "div",
-                {
-                  style: {
-                    display: "flex",
-                    gap: 8,
-                    justifyContent: "flex-end",
-                    marginTop: 10,
-                  },
-                },
-                h(
-                  "button",
-                  { className: "rt-btn", onClick: closeModal },
-                  "关闭",
-                ),
-                h(
-                  "button",
-                  {
-                    className: "rt-btn rt-btn-primary",
-                    disabled: busy || blockers.length > 0 || mode === "dev",
-                    title:
-                      mode === "dev"
-                        ? "开发态安装请用仓库流程升级"
-                        : blockers.length
-                          ? "先解决上面的阻塞项"
-                          : "安装并重启",
-                    onClick: apply,
-                  },
-                  busy ? "更新中…" : "一键更新并重启",
-                ),
-              ),
+              h("button", { className: "rt-btn", onClick: closeModal }, "关闭"),
             ),
           )
         : null,

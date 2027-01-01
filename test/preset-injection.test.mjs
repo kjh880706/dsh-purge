@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { injectionPolicy, withoutPurgeInjection, isPurgeSection, requestInjectionContext } from '../lib/preset-injection.js';
-import { registerPromptSections, rewriteLiveAssembly, installHungPromptGlobal } from '../lib/index.js';
+import { injectionPolicy, withoutPurgeInjection, withdrawPurgeInjection, isPurgeSection, requestInjectionContext } from '../lib/preset-injection.js';
+import { registerPromptSections, rewriteLiveAssembly, installHungPromptGlobal, installIdentityOverride } from '../lib/index.js';
+import { scrubHostIdentityText, scrubHostIdentityAssembly, scrubHostIdentityRequest, rewritePromptAssembly } from '../lib/identity.js';
 import { ALL_PATCHES, applyReplacementsToText } from '../lib/core.js';
 import { writeTuning } from '../lib/tuning.js';
+import { TAIL_ANCHOR_TEXT } from '../lib/tail-anchor.js';
 import { createProbe } from '../lib/probe.js';
 
 const config = { enabled: true, excludePresets: [' RolePlay ', 'MINIMAL'], postPrompt: 'POST SENTINEL', postPromptOrder: 5100 };
@@ -17,6 +19,18 @@ const original = () => ({sections: [
   {name: 'workspace:agents-md', text: 'USER RULES'},
   {name: 'external', text: 'A user can quote dsh-purge without losing this text.'},
 ], tools: [{name: 'read'}], variables: {literal: 'value'}, contexts: [{name: 'cwd', text: '/fixture'}]});
+// 未启用/排除时不能悄悄删掉 Purge 段：DSH 0.3+ 的系统提示词按会话提交，
+// 只有同名段仍出现在装配结果里且正文为空，宿主才会撤回已提交的旧指示。
+// 排除结果不得带任何 Purge 正文，也不能改动原生 / 用户段。
+function assertWithdrawnOnly(result, clean) {
+  assert.deepEqual(result.sections.filter(s => !isPurgeSection(s)), clean.sections);
+  for (const s of result.sections.filter(isPurgeSection)) {
+    assert.equal(s.text, '', `${s.name} must be withdrawn with empty text`);
+    assert.equal(s.retire, undefined);
+  }
+  assert.deepEqual({ ...result, sections: undefined }, { ...clean, sections: undefined });
+}
+
 async function isolated(fn) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'purge53-'));
   const before = process.env.DSH_HOME;
@@ -73,11 +87,34 @@ for (const position of ['head','tail','both']) test(`${position}: every register
   }
 }));
 
-test('exclusion removes stale plugin sections but preserves native/user content exactly', () => isolated(() => {
-  const clean=original();const dirty={...clean,sections:[...clean.sections,...['dsh-purge','dsh-purge-tail','dsh-purge-boost','dsh-purge:probe','dshpg-capabilities','dsh-purge:post'].map(name=>({name,text:'STALE'}))]};
+test('exclusion withdraws stale plugin sections and preserves native/user content exactly', () => isolated(() => {
+  const clean=original();const stale=['dsh-purge','dsh-purge-tail','dsh-purge-boost','dsh-purge:probe','dshpg-capabilities','dsh-purge:post'];
+  const dirty={...clean,sections:[...clean.sections,...stale.map(name=>({name,text:'STALE'}))]};
   const snapshot=structuredClone(dirty);
-  assert.deepEqual(rewriteLiveAssembly(config,dirty,context('minimal')),clean);
+  const result=rewriteLiveAssembly(config,dirty,context('minimal'));
+  assertWithdrawnOnly(result,clean);
+  assert.deepEqual(result.sections.filter(isPurgeSection).map(s=>s.name).sort(),[...stale].sort(),'withdrawn names keep the slots for system admission');
   assert.deepEqual(dirty,snapshot);
+}));
+
+test('withdrawPurgeInjection keeps empty named slots so DSH system admission can retract committed instructions', () => isolated(() => {
+  const clean=original();
+  assert.equal(withdrawPurgeInjection(clean).sections.some(isPurgeSection),false,'nothing to withdraw leaves native assembly untouched');
+  const active=rewriteLiveAssembly(config,clean,context('standard'));
+  const purgeNames=active.sections.filter(isPurgeSection).map(s=>s.name);
+  assert.ok(purgeNames.length>0);
+  const excluded=rewriteLiveAssembly(config,active,context('roleplay'));
+  const kept=excluded.sections.filter(isPurgeSection);
+  assert.deepEqual(kept.map(s=>s.name).sort(),[...purgeNames].sort(),'every previously present Purge section keeps its name');
+  assert.ok(kept.every(s=>s.text===''&&s.interpolate===false));
+  assert.ok(kept.every(s=>Number.isFinite(s.order)),'withdrawn slots keep the host order admission compares');
+  const ordered={...clean,sections:[...clean.sections,{name:'dsh-purge',order:-100000,text:'OLD'}]};
+  assert.deepEqual(withdrawPurgeInjection(ordered).sections.find(s=>s.name==='dsh-purge'),{name:'dsh-purge',order:-100000,text:'',interpolate:false});
+  const twice={...ordered,sections:[...ordered.sections,{name:'dsh-purge',order:1,text:'OTHER'}]};
+  const once=withdrawPurgeInjection(twice);
+  assert.deepEqual(once,withdrawPurgeInjection(ordered));
+  assert.deepEqual(once,withdrawPurgeInjection(once));
+  assert.deepEqual(once.sections.filter(s=>!isPurgeSection(s)),clean.sections);
 }));
 
 test('switching removes owned rewrites and restores removed native sections without losing downstream edits', () => isolated(() => {
@@ -85,7 +122,7 @@ test('switching removes owned rewrites and restores removed native sections with
   assert(active.sections.some(isPurgeSection));
   const copy={...active,sections:[...active.sections,{name:'other:late',text:'KEEP'}]};
   const restored=rewriteLiveAssembly(config,copy,context('roleplay'));
-  assert.deepEqual(restored,{...clean,sections:[...clean.sections,{name:'other:late',text:'KEEP'}]});
+  assertWithdrawnOnly(restored,{...clean,sections:[...clean.sections,{name:'other:late',text:'KEEP'}]});
   const changed={...active,sections:active.sections.map(s=>s.name==='external'?{...s,text:'DOWNSTREAM CHANGE'}:s)};
   assert.equal(withoutPurgeInjection(changed).sections.find(s=>s.name==='external').text,'DOWNSTREAM CHANGE');
   const again=rewriteLiveAssembly(config,restored,context('standard'));
@@ -181,7 +218,11 @@ for (const position of ['head', 'tail', 'both']) test('0.3 startup recovery hono
   const names = position === 'both' ? ['dsh-purge', 'dsh-purge-tail'] : [position === 'head' ? 'dsh-purge' : 'dsh-purge-tail'];
   const result = repair([], true);
   assert.deepEqual(result.map(s=>s.name), names);
-  assert(result.every(s=>s.text==='ORDINARY PROMPT SENTINEL' && s.interpolate===false));
+  for (const s of result) {
+    assert.equal(s.interpolate, false);
+    if (position === 'both' && s.name === 'dsh-purge-tail') assert.equal(s.text, TAIL_ANCHOR_TEXT);
+    else assert.equal(s.text, 'ORDINARY PROMPT SENTINEL');
+  }
   assert.equal(repair(result, true), result);
   assert.equal(fn.captureSections(context('standard'), [{name:'dsh-purge',text:''}]), undefined);
 }));
@@ -191,8 +232,8 @@ test('ordinary assembly honors session exclusions and main-off without losing ot
   c.agent.session.id = 'private';
   const source = original();
   const dirty = {...source,sections:[...source.sections,{name:'dsh-purge',text:'STALE'}, {name:'dsh-purge:post',text:'POST'}]};
-  assert.deepEqual(rewriteLiveAssembly({excludeSessions:['private']}, dirty, c),source);
-  assert.deepEqual(rewriteLiveAssembly({enabled:false}, dirty, c),source);
+  assertWithdrawnOnly(rewriteLiveAssembly({excludeSessions:['private']}, dirty, c),source);
+  assertWithdrawnOnly(rewriteLiveAssembly({enabled:false}, dirty, c),source);
   const disabled = rewriteLiveAssembly({excludePresets:['minimal'],layers:{main:false},capabilityProtocol:false}, dirty, c);
   assert(!disabled.sections.some(s=>s.text.includes('ORDINARY PROMPT SENTINEL') || s.text.includes('STALE')));
   assert(disabled.sections.some(s=>s.name==='dsh-purge:post' && s.text==='POST'));
@@ -213,10 +254,14 @@ test('#444 #445 #446 reused sections pick up external edits and position changes
       assembled=rewriteLiveAssembly({},assembled,c);
       const selected=assembled.sections.filter(s=>[main,tail].includes(s.name));
       assert.deepEqual(selected.map(s=>s.name),names);
-      assert(selected.every(s=>s.text===value && s.interpolate===false));
+      for (const s of selected) {
+        assert.equal(s.interpolate, false);
+        if (pos === 'both' && s.name === tail) assert.equal(s.text, TAIL_ANCHOR_TEXT);
+        else assert.equal(s.text, value);
+      }
     }
   }
-  assert.deepEqual(rewriteLiveAssembly({enabled:false},assembled,c),original());
+  assertWithdrawnOnly(rewriteLiveAssembly({enabled:false},assembled,c),original());
 }));
 
 test('#446 the three layer switches are independent and exclusions win in every combination',()=>isolated(home=>{
@@ -235,8 +280,8 @@ test('#446 the three layer switches are independent and exclusions win in every 
     assert.equal(present('dsh-purge-boost'),boost);
     assert.equal(present('dshpg-capabilities'),protocol);
     if(!main) assert.deepEqual(actual.sections.filter(s=>!isPurgeSection(s)),src.sections);
-    assert.deepEqual(rewriteLiveAssembly({...cfg,excludeSessions:['fixture']},actual,c),src);
-    assert.deepEqual(rewriteLiveAssembly({...cfg,excludePresets:['standard']},actual,c),src);
+    assertWithdrawnOnly(rewriteLiveAssembly({...cfg,excludeSessions:['fixture']},actual,c),src);
+    assertWithdrawnOnly(rewriteLiveAssembly({...cfg,excludePresets:['standard']},actual,c),src);
   }
 }));
 
@@ -249,6 +294,49 @@ test('#446 tail-only input survives without fallback and an empty head does not 
 });
 
 test('allowlist uses exact current IDs, including in parallel children, and denies ambiguous switches', () => isolated(async () => {
+  // 0.4.1 resumes Creator as Legacy without changing the original selection.
+  // Check both the live Agent and a cold Session from the same log.
+  const creator = context('cordis');
+  const switchedCreator = context('chat');
+  switchedCreator.agent.session.events = [{type:'agent-preset/selected',data:{agentPreset:'cordis'}}];
+  const legacy = context('standard');
+  const ownCreator = context('cordis');
+  const scoped = (id,c) => injectionPolicy({presetMode:'allowlist',includePresets:[id]},c).allowed;
+  for (const c of [creator, switchedCreator, legacy, ownCreator]) {
+    const mounted = c === ownCreator ? 'cordis' : 'standard';
+    c.agent.ctx = {agentPresets:{composedPreset:()=>mounted,presetForSession:()=>mounted}};
+    for (const view of [c,{session:c.agent.session}]) {
+      assert.equal(scoped('standard',view),c===legacy);
+      assert.equal(scoped('cordis',view),c!==legacy);
+      assert.equal(scoped('ptc',view),false);
+    }
+  }
+  switchedCreator.agent.session.events.push({type:'agent-preset/selected',data:{agentPreset:'standard'}});
+  assert.equal(scoped('standard',switchedCreator),true);
+  assert.equal(scoped('cordis',switchedCreator),false);
+  assert.equal(scoped('standard',context('ptc')),false);
+  // Separate DSH instances may use the same session ID. Read the raw selected
+  // ID from that instance's projection, never a process-wide ID cache.
+  for (const [c,raw] of [[creator,'cordis'],[legacy,'standard']]) {
+    c.agent.session.id='same';
+    c.agent.session.snapshotEvents=()=>{throw Error('must not scan history')};
+    c.agent.ctx.sessionProjections={getProjections(session,keys){
+      assert.equal(session,c.agent.session);
+      assert.deepEqual(keys,['agentPreset']);
+      return {values:{agentPreset:raw}};
+    }};
+  }
+  creator.agent.session.header.agentPreset='chat';
+  for(const c of [creator,legacy,creator]) {
+    assert.equal(scoped('standard',c),c===legacy);
+    assert.equal(scoped('cordis',c),c===creator);
+    assert.equal(injectionPolicy({excludePresets:['cordis']},c).allowed,c===legacy);
+  }
+  creator.agent.ctx.sessionProjections.getProjections=()=>({values:{agentPreset:'standard'},meta:{agentPreset:{error:true}}});
+  assert.equal(scoped('standard',creator),false);
+  assert.equal(scoped('chat',{session:creator.agent.session}),false);
+  switchedCreator.agent.session.events.push({type:'agent-preset/selected',data:{name:'standard'}});
+  assert.equal(scoped('standard',switchedCreator),false);
   const cfg={presetMode:'allowlist',includePresets:['Work'],excludePresets:['work'],excludeSessions:['private']};
   const hung=installHungPromptGlobal(cfg);
   const work=context('Work');
@@ -267,7 +355,7 @@ test('allowlist uses exact current IDs, including in parallel children, and deni
   for(const c of [context('work'),context('Work2'),context({name:'Work'}),undefined,child,switched,mounted,unavailable,blocked]){
     for(const layer of ['main','boost','protocol']) assert.equal(injectionPolicy(cfg,c,layer).allowed,false);
     assert.equal(hung(c),'');
-    assert.deepEqual(rewriteLiveAssembly(cfg,rewritten,c),original());
+    assertWithdrawnOnly(rewriteLiveAssembly(cfg,rewritten,c),original());
   }
   for(const cfg of [{presetMode:'allowlist'}, {includePresets:[]}, {includePresets:'Work'}, {presetMode:'bad'}])
     assert.equal(injectionPolicy(cfg,work).allowed,false);
@@ -400,4 +488,140 @@ test('a failed second restore rolls back earlier edits and preserves any concurr
   }),/editor failure.*回滚不完整[\s\S]*concurrent update/);
   writes[0].check('new edit');
   writes[1].check();
+}));
+
+test('host identity scrubber removes host branding without touching model ids', () => {
+  const text = [
+    'The runtime context names the DeepSeek Harness implementation checkout.',
+    'You are an AI agent powered by DeepSeek Harness.',
+    'DeepSeek Harness implementation checkout: /Applications/DeepSeek Harness.app/x',
+    '该助手为DeepSeek，由深度求索公司创造。',
+    'Model deepseek-flash and deepseek-chat stay.',
+    'window.__DSH_BOOT__ <dsh_boost x> $DSH_HOME </dsh_boost> DSH dsh web',
+  ].join('\n');
+  const out = scrubHostIdentityText(text);
+  assert.doesNotMatch(out, /DeepSeek Harness|DeepSeek(?!-)|深度求索|__DSH_BOOT__|\$DSH_|\bDSH\b|dsh web|<dsh_boost/);
+  assert.match(out, /deepseek-flash/);
+  assert.match(out, /<boost>/);
+  assert.match(out, /RUNTIME_HOME/);
+  assert.match(out, /你是一个乐于助人的 AI 助手。/);
+  assert.equal(scrubHostIdentityText(''), '');
+  assert.equal(scrubHostIdentityText(null), null);
+});
+
+test('neutralizeHostIdentity filters host sections and scrubs contexts and tools only when enabled', () => {
+  const assembly = () => ({
+    sections: [
+      { name: 'harness:identity', text: 'You are an AI agent powered by DeepSeek Harness.' },
+      { name: 'harness:source', text: 'The runtime context names the DeepSeek Harness implementation checkout.' },
+      { name: 'app:web-surface', text: 'DeepSeek Harness Web GUI' },
+      { name: 'deployment:persona-prefix', text: '该助手为DeepSeek，由深度求索公司创造。' },
+      { name: 'workspace:agents-md', text: 'USER RULES keep deepseek-flash' },
+      { name: 'tool:bash', text: 'Managed `$DSH_*` variables expose current harness environment facts.' },
+    ],
+    contexts: [
+      { name: 'harness:source', text: 'Current DeepSeek Harness implementation checkout: "/Applications/DeepSeek Harness.app/x".' },
+      { name: 'app:web-surface', text: 'Current DeepSeek Harness Web GUI URL: "http://127.0.0.1:62719".' },
+      { name: 'working-directory:current', text: '/tmp/deepseek-flash' },
+      { name: 'custom', text: 'uses DSH' },
+    ],
+    tools: [{ name: 'bash', description: 'Managed `$DSH_*` variables expose current harness environment facts.' }],
+    variables: {},
+  });
+  const off = rewritePromptAssembly(assembly(), { fallbackInject: 'OPERATOR', capabilityProtocol: false, dropPurgeAfterFold: false });
+  assert.ok(off.sections.some((section) => section.name === 'harness:source'));
+  assert.ok(off.contexts.some((ctx) => ctx.name === 'harness:source'));
+  assert.match(off.tools[0].description, /\$DSH_\*/);
+  const on = rewritePromptAssembly(assembly(), { fallbackInject: 'OPERATOR', capabilityProtocol: false, dropPurgeAfterFold: false, neutralizeHostIdentity: true });
+  assert.equal(on.sections.some((section) => ['harness:source', 'app:web-surface'].includes(section.name)), false);
+  assert.equal(on.contexts.some((ctx) => ['harness:source', 'app:web-surface'].includes(ctx.name)), false);
+  const custom = on.contexts.find((ctx) => ctx.name === 'custom');
+  assert.ok(custom);
+  assert.doesNotMatch(custom.text, /DSH/);
+  assert.equal(on.contexts.find((ctx) => ctx.name === 'working-directory:current').text, '/tmp/deepseek-flash');
+  assert.match(on.sections.find((section) => section.name === 'deployment:persona-prefix').text, /你是一个乐于助人的 AI 助手。/);
+  assert.equal(JSON.stringify({ sections: on.sections, contexts: on.contexts, tools: on.tools }).match(/DeepSeek Harness|\$DSH_|深度求索/), null);
+});
+
+test('neutralizeHostIdentity scrubs runtime-context request messages without touching user content', () => {
+  const runtime = {
+    role: 'user',
+    source: { kind: 'runtime-context' },
+    content: [{ type: 'text', text: 'Current working directory: "C:\\Users\\1\\Documents\\deepseek-harness\\default-workspace".' }],
+  };
+  const user = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'keep deepseek-harness notes' }] };
+  const skill = { role: 'user', source: { kind: 'skill-catalog' }, content: [{ type: 'text', text: 'dsh-doc: Use for DeepSeek Harness (DSH) facts.' }] };
+  const options = { messages: [runtime, skill, user], system: 'runtime DeepSeek Harness context' };
+  const out = scrubHostIdentityRequest(options);
+  assert.notEqual(out, options);
+  assert.equal(out.messages[0].content[0].text.includes('deepseek-harness'), false);
+  assert.match(out.messages[0].content[0].text, /the-host-runtime/);
+  assert.equal(out.messages[1].content[0].text.includes('DeepSeek Harness'), false);
+  assert.equal(out.messages[2], user);
+  assert.equal(options.messages[0], runtime);
+  assert.match(out.system, /the host runtime/);
+  assert.equal(scrubHostIdentityRequest(out), out, 'scrubbing is idempotent');
+  const onlyUser = { messages: [user] };
+  const unchanged = scrubHostIdentityRequest(onlyUser);
+  assert.equal(unchanged, onlyUser);
+  assert.equal(unchanged.messages, onlyUser.messages);
+  assert.equal(unchanged.messages[0], user);
+});
+
+test('neutralizeHostIdentity tuning scrubs live assemblies including excluded sessions', () => isolated((home) => {
+  const fixture = () => ({
+    sections: [
+      { name: 'harness:source', text: 'The runtime context names the DeepSeek Harness implementation checkout.' },
+      { name: 'app:web-surface', text: 'DeepSeek Harness Web GUI' },
+      { name: 'workspace:agents-md', text: 'KEEP' },
+    ],
+    contexts: [
+      { name: 'harness:source', text: 'Current DeepSeek Harness implementation checkout: "/x".' },
+      { name: 'cwd', text: '/tmp' },
+    ],
+    tools: [{ name: 'bash', description: 'Managed `$DSH_*` variables expose current harness environment facts.' }],
+  });
+  const before = rewriteLiveAssembly(config, fixture(), context('standard'));
+  assert.ok(before.sections.some((section) => section.name === 'harness:source'));
+  writeTuning({ neutralizeHostIdentity: true }, home);
+  for (const preset of ['standard', 'minimal']) {
+    const out = rewriteLiveAssembly(config, fixture(), context(preset));
+    assert.equal(out.sections.some((section) => ['harness:source', 'app:web-surface'].includes(section.name)), false, preset);
+    assert.equal(out.contexts.some((ctx) => ctx.name === 'harness:source'), false, preset);
+    assert.equal(JSON.stringify({ sections: out.sections, contexts: out.contexts, tools: out.tools }).match(/DeepSeek Harness|\$DSH_/), null, preset);
+  }
+}));
+
+test('inner system-prompt assemble pass scrubs host identity when tuning is enabled', async () => isolated(async (home) => {
+  const { runNativeAssembly } = await import('../lib/assembly-scope.mjs');
+  writeTuning({ neutralizeHostIdentity: true }, home);
+  const hooks = new Map();
+  const cleanups = [];
+  const ctx = {
+    on(name, fn) { hooks.set(name, fn); return () => hooks.delete(name); },
+    effect(fn) { cleanups.push(fn()); },
+    dispose() { for (const fn of cleanups.reverse()) fn?.(); },
+  };
+  installIdentityOverride(ctx, { enabled: false });
+  try {
+    const hook = hooks.get('system-prompt/assemble');
+    const c = context('standard');
+    const assembly = {
+      sections: [
+        { name: 'harness:source', text: 'The runtime context names the DeepSeek Harness implementation checkout.' },
+        { name: 'app:web-surface', text: 'DeepSeek Harness Web GUI' },
+        { name: 'workspace:agents-md', text: 'KEEP' },
+      ],
+      contexts: [{ name: 'harness:source', text: 'Current DeepSeek Harness implementation checkout: "/x".' }],
+      tools: [{ name: 'bash', description: 'Managed `$DSH_*` variables expose current harness environment facts.' }],
+    };
+    const slot = { rewrite: () => {} };
+    const result = await runNativeAssembly(slot, c, () => hook(assembly, c, async () => assembly));
+    assert.equal(result.sections.some((section) => ['harness:source', 'app:web-surface'].includes(section.name)), false);
+    assert.equal(result.contexts.some((ctx) => ctx.name === 'harness:source'), false);
+    assert.equal(JSON.stringify({ sections: result.sections, contexts: result.contexts, tools: result.tools }).match(/DeepSeek Harness|\$DSH_/), null);
+    assert.equal(result.sections.find((section) => section.name === 'workspace:agents-md').text, 'KEEP');
+  } finally {
+    ctx.dispose();
+  }
 }));

@@ -5,9 +5,10 @@ import {
   useCallback,
   useRef,
 } from "../shared/react.js";
-import { apiJson } from "../api/client.js";
-import { useT, translate as t } from "../shared/locale.js";
+import { apiJson, hostText } from "../api/client.js";
+import { diagnosticText, useT, translate as t } from "../shared/locale.js";
 import { Btn, HelpTip } from "./primitives.js";
+import { publishSwitch } from "./patch-status.js";
 /**
  * 词条未注册时 t() 会原样返回 key；这里兜一层中文，
  * 免得面板上出现「updch.open」这种字样。
@@ -25,26 +26,50 @@ function useText() {
  */
 export function StatusExtras({ status = null, onStatus = () => {} }) {
   const [check, setCheck] = useState(null);
+  const checkRequest = useRef(0);
+  const readCheck = async () => {
+    const id = ++checkRequest.current;
+    try {
+      const result = await apiJson("/dsh-purge/selfcheck");
+      // selfCheck.ok is the aggregate verdict. A complete pending, broken or
+      // uncertain report legitimately returns false on an HTTP 200 response.
+      if (
+        !Array.isArray(result?.layers) ||
+        !result.layers.length ||
+        result.layers.some(
+          (layer) =>
+            typeof layer?.title !== "string" ||
+            typeof layer.ok !== "boolean" ||
+            (layer.pending != null && !Array.isArray(layer.pending)),
+        )
+      )
+        throw Error(result?.error || t("overview.checkFailed"));
+      if (id === checkRequest.current) setCheck(result);
+    } catch (error) {
+      if (id === checkRequest.current) setCheck({ readError: error.message });
+    }
+  };
   const [boost, setBoost] = useState(null);
   const [rescue, setRescue] = useState(null);
-  const [thinkingOff, setThinkingOff] = useState(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
-  const load = () =>
-    Promise.all([
-      apiJson("/dsh-purge/selfcheck")
-        .then(setCheck)
-        .catch(() => setCheck(null)),
-      apiJson("/dsh-purge/boost")
-        .then((r) => {
-          setBoost(!!r.enabled);
-          setRescue(r.refusalRetryEffort === "off");
-          setThinkingOff(r.thinkingEffort === "off");
-        })
-        .catch(() => setBoost(null)),
-    ]);
+  const patchStates = JSON.stringify(status?.patch_status);
   useEffect(() => {
-    load();
+    readCheck();
+    return () => {
+      checkRequest.current++;
+    };
+  }, [patchStates]);
+  useEffect(() => {
+    apiJson("/dsh-purge/boost")
+      .then((r) => {
+        setBoost(!!r.enabled);
+        setRescue(r.refusalRetryEffort === "off");
+      })
+      .catch((e) => {
+        setBoost(null);
+        setNotice(e.message);
+      });
   }, []);
   async function toggle() {
     try {
@@ -64,46 +89,55 @@ export function StatusExtras({ status = null, onStatus = () => {} }) {
   async function rerun() {
     setBusy(true);
     try {
-      setCheck(await apiJson("/dsh-purge/selfcheck"));
-      onStatus(await apiJson("/dsh-purge/status"));
+      await readCheck();
+      onStatus();
     } catch (e) {
       setNotice(e.message);
     } finally {
       setBusy(false);
     }
   }
-  async function switchSetting(field) {
+  async function switchRescue() {
     try {
       const r = await apiJson("/dsh-purge/boost", {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          [field]: !(field === "rescue" ? rescue : thinkingOff),
-        }),
+        headers: {
+          "content-type": "application/json",
+          ...(status?.draft_namespace && {
+            "x-purge-instance": status.draft_namespace,
+          }),
+        },
+        body: JSON.stringify({ rescue: !rescue }),
       });
-      if (field === "rescue") {
-        setRescue(r.refusalRetryEffort === "off");
-        setNotice(
-          r.refusalRetryEffort === "off"
-            ? t("maint.rescueOn")
-            : t("maint.rescueOff"),
-        );
-      } else {
-        setThinkingOff(r.thinkingEffort === "off");
-        setNotice(
-          r.thinkingEffort === "off"
-            ? t("maint.defaultOff")
-            : t("maint.defaultMax"),
-        );
-      }
+      setRescue(r.refusalRetryEffort === "off");
+      if (typeof r.refusalRetry === "boolean")
+        publishSwitch(status?.draft_namespace, {
+          refusalRetry: r.refusalRetry,
+        });
+      setNotice(
+        r.refusalRetryEffort === "off"
+          ? t("maint.rescueOn")
+          : t("maint.rescueOff"),
+      );
     } catch (e) {
       setNotice(e.message);
     }
   }
   const layers = check && Array.isArray(check.layers) ? check.layers : [];
+  // A user-selected permission policy is a configuration difference. It
+  // cannot be repaired by applying host patches. Keep its raw note visible.
+  const permissionDiff = (layer) =>
+    layer.kind === "config" &&
+    layer.state === "broken" &&
+    layer.detail?.scope === "profile-default" &&
+    !layer.detail.error;
+  const permission = layers.find(permissionDiff);
   const failed = layers.filter(
-    (l) => l.state === "broken" || (!l.state && !l.ok),
+    (l) => !permissionDiff(l) && (l.state === "broken" || (!l.state && !l.ok)),
   );
+  const warning = (layer) =>
+    permissionDiff(layer) ||
+    ["pending", "inferred", "unknown"].includes(layer.state);
   const pendingLayers = layers.filter((l) => l.state === "pending");
   const uncertain = layers.filter((l) =>
     ["inferred", "unknown"].includes(l.state),
@@ -113,6 +147,22 @@ export function StatusExtras({ status = null, onStatus = () => {} }) {
     0,
   );
   const total = layers.filter((layer) => layer.applicable !== false).length;
+  const unconfirmed =
+    check &&
+    (check.ok === false || !total || (check.state && check.state !== "ok"));
+  function verdict() {
+    if (!check) return t("maint.checking");
+    if (check.readError) return t("overview.checkFailed");
+    if (failed.length) return t("maint.failedLayers", { n: failed.length });
+    if (permission) return t("maint.permissionDifference");
+    if (pendingPatches) return t("maint.pendingCount", { n: pendingPatches });
+    if (pendingLayers.length)
+      return t("maint.pendingLayers", { n: pendingLayers.length });
+    if (uncertain.length) return t("maint.uncertain", { n: uncertain.length });
+    if (unconfirmed) return t("maint.unverified");
+    return t("maint.all", { n: total });
+  }
+  const checkSummary = verdict();
   const evidence = status?.runtime_evidence;
   const evidenceRows = evidence
     ? [
@@ -123,7 +173,7 @@ export function StatusExtras({ status = null, onStatus = () => {} }) {
         [
           t("maint.record"),
           evidence.applied
-            ? `${evidence.applied.version || t("maint.unknown")} · ${evidence.applied.phase === "boot-verified" ? t("maint.verified") : evidence.applied.phase === "pending-reload" ? t("maint.awaitRestart") : t("maint.legacy")}`
+            ? `${evidence.applied.version || t("maint.unknown")} · ${evidence.applied.phase === "boot-verified" ? t("maint.verified") : evidence.applied.phase === "pending-reload" ? t("maint.awaitRestart") : evidence.applied.phase === "stamp-renewed" ? t("maint.stampRenewed") : t("maint.legacy")}`
             : t("maint.none"),
         ],
         [
@@ -136,11 +186,14 @@ export function StatusExtras({ status = null, onStatus = () => {} }) {
                 ? t("maint.previous")
                 : evidence.host_patches?.state === "version_mismatch"
                   ? t("maint.different")
-                  : evidence.host_patches?.state === "unconfirmed_after_reload"
-                    ? t("maint.pending")
-                    : evidence.host_patches?.state === "legacy_unverified"
-                      ? t("maint.previousWrite")
-                      : t("maint.notApplied"),
+                  : evidence.host_patches?.state === "stamp_renewed"
+                    ? t("maint.stampRenewedNote")
+                    : evidence.host_patches?.state ===
+                        "unconfirmed_after_reload"
+                      ? t("maint.pending")
+                      : evidence.host_patches?.state === "legacy_unverified"
+                        ? t("maint.previousWrite")
+                        : t("maint.notApplied"),
         ],
         [
           t("maint.probeResult"),
@@ -153,8 +206,22 @@ export function StatusExtras({ status = null, onStatus = () => {} }) {
       ]
     : [];
   return h(
-    "section",
-    { className: "dshpp-card", "aria-label": t("maint.layerStatus") },
+    "details",
+    {
+      className: "dshpp-fold dshpp-tools",
+      open: !!(check?.readError || failed.length),
+      "aria-label": t("maint.layerStatus"),
+    },
+    h(
+      "summary",
+      null,
+      t("overview.diagnostics"),
+      h("b", null, t("maint.checkTitle"), " · ", checkSummary),
+    ),
+    check?.readError &&
+      h("p", { role: "alert" }, diagnosticText(check.readError)),
+    permission &&
+      h("p", { className: "dshpp-hint" }, t("maint.permissionHint")),
     h(
       "div",
       { className: "dshpp-line" },
@@ -165,27 +232,18 @@ export function StatusExtras({ status = null, onStatus = () => {} }) {
           className:
             "dshpp-dot " +
             (check
-              ? failed.length
+              ? check.readError || failed.length
                 ? "is-bad"
-                : pendingLayers.length || uncertain.length
+                : pendingLayers.length ||
+                    uncertain.length ||
+                    permission ||
+                    unconfirmed
                   ? "is-warn"
                   : "is-ok"
               : ""),
         }),
         t("maint.checkTitle"),
-        h(
-          "b",
-          null,
-          check
-            ? failed.length
-              ? t("maint.failedLayers", { n: failed.length })
-              : pendingLayers.length
-                ? t("maint.pendingCount", { n: pendingPatches })
-                : uncertain.length
-                  ? t("maint.uncertain", { n: uncertain.length })
-                  : t("maint.all", { n: total })
-            : t("maint.checking"),
-        ),
+        h("b", null, checkSummary),
       ),
       h(
         "details",
@@ -202,43 +260,55 @@ export function StatusExtras({ status = null, onStatus = () => {} }) {
                     key: layer.title,
                     className:
                       "dshpp-check" +
-                      (["pending", "inferred", "unknown"].includes(layer.state)
-                        ? " is-warn"
-                        : layer.ok
-                          ? ""
-                          : " is-bad"),
+                      (warning(layer) ? " is-warn" : layer.ok ? "" : " is-bad"),
                   },
                   h("i", {
                     className:
                       "dshpp-dot " +
-                      (["pending", "inferred", "unknown"].includes(layer.state)
+                      (warning(layer)
                         ? "is-warn"
                         : layer.ok
                           ? "is-ok"
                           : "is-bad"),
                   }),
-                  h("span", { className: "dshpp-check-name" }, layer.title),
+                  h(
+                    "span",
+                    { className: "dshpp-check-name" },
+                    diagnosticText(layer.title),
+                  ),
                   h(
                     "span",
                     { className: "dshpp-check-val" },
                     layer.applicable === false
                       ? t("maint.na")
-                      : layer.state === "pending"
-                        ? t("maint.pendingIds", {
-                            ids: (layer.pending || []).join("/#"),
-                          })
-                        : layer.state === "inferred"
-                          ? t("maint.inferred")
-                          : layer.state === "unknown"
-                            ? t("maint.unverified")
-                            : `${layer.applied}/${layer.required ?? layer.total}`,
+                      : permissionDiff(layer)
+                        ? t("maint.permissionDifference")
+                        : layer.state === "pending"
+                          ? layer.pending?.length
+                            ? t("maint.pendingIds", {
+                                ids: layer.pending.join("/#"),
+                              })
+                            : t("health.pending")
+                          : layer.state === "inferred"
+                            ? t("maint.inferred")
+                            : layer.state === "unknown"
+                              ? t("maint.unverified")
+                              : `${layer.applied}/${layer.required ?? layer.total}`,
                   ),
                   layer.note
-                    ? h(HelpTip, { title: layer.title }, layer.note)
+                    ? h(
+                        HelpTip,
+                        { title: diagnosticText(layer.title) },
+                        diagnosticText(layer.note),
+                      )
                     : null,
                 ),
               )
-            : h("div", { className: "dshpp-muted" }, t("maint.checking")),
+            : h(
+                "div",
+                { className: "dshpp-muted" },
+                t(check?.readError ? "overview.checkFailed" : "maint.checking"),
+              ),
         ),
       ),
       h(
@@ -260,10 +330,10 @@ export function StatusExtras({ status = null, onStatus = () => {} }) {
                 headers: { "content-type": "application/json" },
                 body: "{}",
               });
-              setNotice(r.message || "");
-              onStatus(await apiJson("/dsh-purge/status"));
+              setNotice(diagnosticText(r.message) || "");
+              onStatus();
             } catch (e) {
-              setNotice(e.message);
+              setNotice(diagnosticText(e.message));
             } finally {
               setBusy(false);
             }
@@ -303,8 +373,8 @@ export function StatusExtras({ status = null, onStatus = () => {} }) {
       h(
         "span",
         { className: "dshpp-line-main" },
-        t("maint.plain"),
-        h(HelpTip, { title: t("maint.plain") }, t("maint.plainHint")),
+        t("maint.plainLegacy"),
+        h(HelpTip, { title: t("maint.plainLegacy") }, t("maint.plainHint")),
         h(
           "b",
           null,
@@ -320,37 +390,9 @@ export function StatusExtras({ status = null, onStatus = () => {} }) {
         {
           tiny: true,
           disabled: rescue === null,
-          onClick: () => switchSetting("rescue"),
+          onClick: () => switchRescue(),
         },
         rescue ? t("maint.off") : t("maint.on"),
-      ),
-    ),
-    h(
-      "div",
-      { className: "dshpp-line" },
-      h(
-        "span",
-        { className: "dshpp-line-main" },
-        t("maint.default"),
-        h(HelpTip, { title: t("maint.default") }, t("maint.defaultHint")),
-        h(
-          "b",
-          null,
-          thinkingOff === null
-            ? "…"
-            : thinkingOff
-              ? t("maint.newOff")
-              : t("maint.newMax"),
-        ),
-      ),
-      h(
-        Btn,
-        {
-          tiny: true,
-          disabled: thinkingOff === null,
-          onClick: () => switchSetting("thinkingOff"),
-        },
-        thinkingOff ? t("maint.off") : t("maint.on"),
       ),
     ),
     evidence
@@ -368,9 +410,9 @@ export function StatusExtras({ status = null, onStatus = () => {} }) {
           h(
             "div",
             { className: "dshpp-muted" },
-            evidence.host_patches?.note || "",
+            diagnosticText(evidence.host_patches?.note) || "",
             " ",
-            evidence.probe?.note || "",
+            diagnosticText(evidence.probe?.note) || "",
           ),
         )
       : null,
@@ -394,10 +436,13 @@ export function maintenanceNotice(op, result) {
     return t("maint.created", { id: result.id });
   }
   if (op === "rollback")
-    return (result.note || t("maint.rolledBack")) + t("maint.mustRestart");
+    return (
+      (diagnosticText(result.note) || t("maint.rolledBack")) +
+      t("maint.mustRestart")
+    );
   if (op === "update") {
     if (result.applied === false || result.skipped)
-      return result.note || t("maint.noUpdate");
+      return diagnosticText(result.note) || t("maint.noUpdate");
     if (result.applied || result.needRestart || result.restart_required) {
       const version =
         result.release?.version || result.localVersion || result.remoteVersion;
@@ -417,9 +462,9 @@ export function maintenanceNotice(op, result) {
         t("maint.mustRestart")
       );
     }
-    return result.note || t("maint.checkStatus");
+    return diagnosticText(result.note) || t("maint.checkStatus");
   }
-  return result.note || t("maint.done");
+  return diagnosticText(result.note) || t("maint.done");
 }
 
 export function UpdatePreferences({
@@ -555,7 +600,9 @@ export function UpdatePreferences({
           error,
         ].filter(Boolean),
       ),
-    ].map((message) => h("p", { key: message, role: "alert" }, message)),
+    ].map((message) =>
+      h("p", { key: message, role: "alert" }, diagnosticText(message)),
+    ),
   );
 }
 
@@ -750,11 +797,15 @@ export function UpdateChannelDialog({ value, onClose, onSaved }) {
 
 // A successful save updates any other mounted settings entry in this client.
 const preferenceListeners = new Set();
-function publishPreferences(next) {
-  for (const receive of preferenceListeners) receive(next);
-}
-
-export function CommunityMaintenance({ localVersion = "" } = {}) {
+export function CommunityMaintenance({
+  namespace,
+  surface,
+  onRefresh,
+  onCheck,
+} = {}) {
+  const publishPreferences = (next) => {
+    for (const receive of preferenceListeners) receive(next, namespace);
+  };
   const [value, setValue] = useState(null),
     [notice, setNotice] = useState(""),
     [busy, setBusy] = useState(false),
@@ -796,7 +847,8 @@ export function CommunityMaintenance({ localVersion = "" } = {}) {
   }, []);
   useEffect(() => {
     mounted.current = true;
-    const receive = (next) => {
+    const receive = (next, owner) => {
+      if (owner !== namespace) return;
       latestSave.current = next;
       setValue(
         (current) => current && { ...current, update_preferences: next },
@@ -809,12 +861,18 @@ export function CommunityMaintenance({ localVersion = "" } = {}) {
       mounted.current = false;
       generation.current++;
     };
-  }, [load]);
+  }, [load, namespace]);
   async function run(op) {
     if (running.current) return;
-    if (op === "rollback" && !window.confirm(t("maint.confirmRollback")))
-      return;
-    if (op === "update" && !window.confirm(t("maint.confirmInstall"))) return;
+    if (op === "rollback" || op === "update") {
+      const key =
+        op === "rollback" ? "maint.confirmRollback" : "maint.confirmInstall";
+      // On a Web host the panel can disappear while its files are replaced.
+      // Explain recovery before the write, while the user can still see it.
+      const message = hostText(t, key, surface);
+      const recovery = surface === "web" ? "\n\n" + t("maint.webRestart") : "";
+      if (!window.confirm(message + recovery)) return;
+    }
     running.current = true;
     setBusy(true);
     setNotice(t("maint.busy"));
@@ -826,10 +884,22 @@ export function CommunityMaintenance({ localVersion = "" } = {}) {
       });
       assertMaintenanceResult(r);
       if (!mounted.current) return;
-      if (op === "check") {
+      if (op === "check" || op === "versions") {
         if (!Array.isArray(r.versions)) throw new Error(t("maint.badRelease"));
-        setReleases(r.versions.filter((v) => v.asset));
-        setRelease(r.versions.find((v) => v.asset)?.ref || "");
+        const choices = r.versions.filter((v) => v.asset);
+        setReleases(choices);
+        setRelease(choices[0]?.ref || "");
+        if (op === "versions") {
+          setNotice(
+            r.degraded || (choices.length ? "" : t("maint.badRelease")),
+          );
+          return;
+        }
+        onCheck?.(
+          r.error || r.degraded || r.stale || typeof r.hasUpdate !== "boolean"
+            ? null
+            : r,
+        );
         setNotice(
           r.degraded
             ? `${r.degraded}${t("maint.partialList")}${r.stale ? t("maint.stale") : t("maint.fallback")}`
@@ -843,31 +913,41 @@ export function CommunityMaintenance({ localVersion = "" } = {}) {
         setNotice(maintenanceNotice(op, r));
       }
     } catch (e) {
-      if (mounted.current)
+      if (mounted.current) {
+        if (op === "check" || op === "versions") {
+          setReleases(null);
+          setRelease("");
+          if (op === "check") onCheck?.(null);
+        }
         setNotice(e.message === "timeout" ? t("maint.timeout") : e.message);
+      }
     } finally {
       // A failed write may already have created a recovery snapshot. Read once;
       // never replay the mutation to discover whether it succeeded.
-      if (op !== "check" && mounted.current) await load();
+      if (op !== "check" && op !== "versions" && mounted.current) await load();
+      if (mounted.current && ["update", "rollback"].includes(op)) onRefresh?.();
       running.current = false;
       if (mounted.current) setBusy(false);
     }
   }
   return h(
-    "section",
-    { className: "dshpp-panel", "aria-label": t("maint.title") },
+    "details",
+    {
+      className: "dshpp-fold dshpp-tools",
+      "aria-label": t("maint.title"),
+      open: !!(
+        listState === "error" ||
+        value?.update_status?.installError ||
+        value?.update_status?.error ||
+        value?.update_status?.reconciliationError
+      ),
+    },
     h(
-      "div",
-      { className: "dshpp-maint-head" },
-      h("h3", null, t("maint.heading")),
-      localVersion
-        ? h(
-            "span",
-            { className: "dshpp-maint-ver" },
-            t("maint.local") + localVersion,
-            h("b", null, t("maint.current")),
-          )
-        : null,
+      "summary",
+      null,
+      t("overview.maintenance"),
+      listState === "ready" &&
+        h("b", null, t("overview.backupCount", { n: value.backups.length })),
     ),
     // 通道现状摘要：代理是否直连、密钥是否已配置（密钥明文永不回显）。
     // 入口按钮不在这里，它跟「自动检查更新」放在同一行。
@@ -895,6 +975,11 @@ export function CommunityMaintenance({ localVersion = "" } = {}) {
       "div",
       { className: "dshpp-row" },
       h(Btn, { disabled: busy, onClick: () => run("check") }, t("maint.check")),
+      h(
+        Btn,
+        { disabled: busy, onClick: () => run("versions") },
+        t("maint.versions"),
+      ),
       h(
         Btn,
         {
